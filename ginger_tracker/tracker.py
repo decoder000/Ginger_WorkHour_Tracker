@@ -20,6 +20,7 @@ from typing import Callable, Iterable
 from .backup import create_backup
 from .config import Settings
 from .debounce import Debouncer
+from .ginger_telemetry import TaskHistoryMetrics
 from .input_rules import Classified, Hotkey
 from .metrics import DailyMetrics, compute_daily_metrics
 from .state_machine import Bucket, TimerState, TimerStateMachine
@@ -39,12 +40,14 @@ class SubmitResult:
 class Tracker:
     def __init__(self, storage: Storage, settings: Settings | None = None,
                  clock: Clock = system_clock, backups_dir: Path | None = None,
-                 notify: Callable[[str], None] | None = None) -> None:
+                 notify: Callable[[str], None] | None = None,
+                 debug_log: Callable[[str, str], None] | None = None) -> None:
         self.storage = storage
         self.settings = settings or storage.load_settings()
         self.clock = clock
         self.backups_dir = backups_dir
         self.notify = notify or (lambda msg: log.info(msg))
+        self.debug_log = debug_log
         self.sm = TimerStateMachine(self.settings.idle_timeout_s)
         self._debouncers: dict[str, Debouncer] = {}
         self.session_id: int | None = None
@@ -57,6 +60,7 @@ class Tracker:
         self.active_window_label: str = ""
         self._last_flush = 0.0
         self._last_backup = 0.0
+        self._task_history_cache: dict[str, TaskHistoryMetrics] = {}
 
     # ------------------------------------------------------------------
     # Active-window convenience views
@@ -106,6 +110,13 @@ class Tracker:
             self.notify(f"Recovered {count} unfinished session(s) from last run.")
         return count
 
+    def _debug(self, tag: str, message: str) -> None:
+        if self.debug_log is not None:
+            try:
+                self.debug_log(tag, message)
+            except Exception:
+                pass
+
     def start(self, focused: bool, window_key: str = "", window_label: str = "") -> int:
         now = self.clock()
         self.recover_unfinished_sessions()
@@ -116,6 +127,13 @@ class Tracker:
         self.session_id = self.storage.create_session(now, self.sm.snapshot())
         self._last_flush = now
         self.backup("startup")
+        if focused:
+            self._debug(
+                "TIMER",
+                f"Ginger focused{self._tag(window_label)} -> waiting for map interaction (active worktimer paused)",
+            )
+        else:
+            self._debug("TIMER", "Session started unfocused (active worktimer paused)")
         return self.session_id
 
     def shutdown(self) -> None:
@@ -160,12 +178,27 @@ class Tracker:
     def tick(self, focused: bool | None = None, window_key: str | None = None,
              window_label: str | None = None) -> None:
         now = self._now()
+        prev_state = self.sm.state
         if focused is not None:
             if focused and window_key is not None:
                 self.active_window_key = window_key
                 self.active_window_label = window_label or ""
             self.sm.set_focus(focused, now)
         self.sm.tick(now)
+        new_state = self.sm.state
+        if new_state != prev_state:
+            if new_state is TimerState.UNFOCUSED and prev_state is TimerState.ACTIVE:
+                self._debug("TIMER", "Active worktimer paused on unfocus (Ginger lost focus)")
+            elif new_state is TimerState.IDLE and prev_state is TimerState.ACTIVE:
+                self._debug(
+                    "TIMER",
+                    f"Active worktimer paused on idle timeout ({self.settings.idle_timeout_s:.0f}s without qualifying interaction)",
+                )
+            elif new_state is TimerState.IDLE and prev_state is TimerState.UNFOCUSED and self.sm.awaiting_action:
+                self._debug(
+                    "TIMER",
+                    f"Ginger focused{self._tag(self.active_window_label)} -> waiting for map interaction (active worktimer paused)",
+                )
         due = [(wk, fire_at, wl) for wk, (fire_at, wl) in self.pending_auto_starts.items()
                if now >= fire_at]
         for wk, fire_at, wl in sorted(due, key=lambda item: item[1]):
@@ -209,14 +242,27 @@ class Tracker:
         """Handle one classified input event. Only events occurring while a
         Ginger 2025 window is the focused foreground window have any effect."""
         now = self._now()
+        prev_state = self.sm.state
         if focused != self.sm.focused:
             self.sm.set_focus(focused, now)
+            if not focused and prev_state is TimerState.ACTIVE:
+                self._debug("TIMER", "Active worktimer paused on unfocus (Ginger lost focus)")
+            elif focused and prev_state is TimerState.UNFOCUSED and self.sm.state is TimerState.IDLE:
+                self._debug(
+                    "TIMER",
+                    f"Ginger focused{self._tag(window_label)} -> waiting for map interaction (active worktimer paused)",
+                )
         if not focused:
             return
         self.active_window_key = window_key
         self.active_window_label = window_label
         if classified.counts:
-            self.sm.activity(now)
+            was_active = self.sm.state is TimerState.ACTIVE
+            if self.sm.activity(now) and not was_active:
+                self._debug(
+                    "TIMER",
+                    f"Active worktimer started on map/workspace input ({classified.reason}){self._tag(window_label)}",
+                )
         if classified.hotkey is not None:
             self.handle_hotkey(classified.hotkey, window_key=window_key, window_label=window_label)
 
@@ -363,6 +409,7 @@ class Tracker:
         if target_day == local_day(now):
             self.pending_auto_starts.clear()
             self.tasks_by_window.clear()
+            self._task_history_cache.pop(target_day, None)
             for d in self._debouncers.values():
                 d.reset()
             self.sm.drain_credits()
@@ -393,11 +440,23 @@ class Tracker:
     # Pause / settings
     # ------------------------------------------------------------------
     def pause(self) -> None:
+        prev = self.sm.state
         self.sm.pause(self._now())
+        if prev is not TimerState.PAUSED and self.sm.state is TimerState.PAUSED:
+            self._debug("TIMER", "Active worktimer manually paused")
         self.flush()
 
     def resume(self) -> None:
+        prev = self.sm.state
         self.sm.resume(self._now())
+        if prev is TimerState.PAUSED and self.sm.state is not TimerState.PAUSED:
+            if self.sm.focused:
+                self._debug(
+                    "TIMER",
+                    f"Manual pause cleared{self._tag(self.active_window_label)} -> waiting for map interaction",
+                )
+            else:
+                self._debug("TIMER", "Manual pause cleared (unfocused)")
         self.flush()
 
     def toggle_pause(self) -> None:
@@ -445,6 +504,30 @@ class Tracker:
             subs,
             self.settings.target_hours,
         )
+
+    def task_history(self, day: str | None = None) -> TaskHistoryMetrics:
+        target_day = day or local_day(self.clock())
+        cached = self._task_history_cache.get(target_day)
+        if cached is None:
+            cached = self.storage.load_task_history(target_day)
+            self._task_history_cache[target_day] = cached
+        return cached
+
+    def update_task_history(
+        self, metrics: TaskHistoryMetrics, day: str | None = None
+    ) -> TaskHistoryMetrics:
+        target_day = day or local_day(self.clock())
+        cur = self.task_history(target_day)
+        if (
+            metrics.submitted == cur.submitted
+            and metrics.under_review == cur.under_review
+            and metrics.approved == cur.approved
+            and metrics.source == cur.source
+        ):
+            return cur
+        self.storage.save_task_history(target_day, metrics)
+        self._task_history_cache[target_day] = metrics
+        return metrics
 
     def current_task_elapsed(self, window_key: str | None = None) -> float | None:
         key = self.active_window_key if window_key is None else window_key

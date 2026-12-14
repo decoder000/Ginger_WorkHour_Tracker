@@ -25,6 +25,7 @@ from .detection import (
     ThreeLayerDetectionPipeline,
 )
 from .focus import UNFOCUSED_SNAPSHOT, FocusSnapshot
+from .ginger_telemetry import GingerTelemetryReader, TaskHistoryMetrics, default_ginger_dir
 from .input_rules import EventKind, Hotkey
 from .ocr_reader import TransitionOcrReader
 from .tracker import Tracker
@@ -67,6 +68,7 @@ class _WorkerCmd:
     process_names: tuple[str, ...] = ()
     debug_enabled: bool = False
     debug_path: Path | None = None
+    ginger_dir: Path | None = None
     flag: bool = False
 
 
@@ -120,6 +122,8 @@ class DetectionWorker:
         pipeline: ThreeLayerDetectionPipeline | None = None,
         steady_poll_s: float = STEADY_POLL_S,
         transition_poll_s: float = TRANSITION_POLL_S,
+        ginger_dir: Path | None = None,
+        enable_telemetry: bool = True,
     ) -> None:
         self.steady_poll_s = steady_poll_s
         self.transition_poll_s = transition_poll_s
@@ -132,11 +136,22 @@ class DetectionWorker:
                 sandbox_hwnds=sandbox_hwnds,
             )
             dbg = DetectionDebugLogger(log_path=debug_log_path, enabled=debug_log_enabled)
+            telemetry = (
+                GingerTelemetryReader(
+                    ginger_dir if ginger_dir is not None else default_ginger_dir(),
+                    debug_logger=dbg,
+                    prime_existing=True,
+                    auto_adopt_exe=True,
+                )
+                if enable_telemetry
+                else None
+            )
             self.pipeline = ThreeLayerDetectionPipeline(
                 win32_enum=enum,
                 uia_reader=UiaWindowReader(),
                 ocr_reader=TransitionOcrReader(),
                 debug_logger=dbg,
+                telemetry=telemetry,
             )
 
         self._cmd_queue: "queue.Queue[_WorkerCmd]" = queue.Queue(maxsize=MAX_CMD_QUEUE)
@@ -147,6 +162,7 @@ class DetectionWorker:
         self._state_lock = threading.Lock()
         self._latest_focus: FocusSnapshot = UNFOCUSED_SNAPSHOT
         self._latest_states: dict[str, HwndStateView] = {}
+        self._latest_task_history: TaskHistoryMetrics = TaskHistoryMetrics()
         self._any_pending_submit = False
         self._thread: threading.Thread | None = None
 
@@ -198,6 +214,11 @@ class DetectionWorker:
     def any_pending_submit(self) -> bool:
         with self._state_lock:
             return self._any_pending_submit
+
+    @property
+    def task_history(self) -> TaskHistoryMetrics:
+        with self._state_lock:
+            return self._latest_task_history
 
     def drain_actions(self) -> list[DetectionAction]:
         items: list[DetectionAction] = []
@@ -283,7 +304,13 @@ class DetectionWorker:
         process_names: Sequence[str],
         debug_log_enabled: bool,
         debug_log_path: Path | None = None,
+        ginger_dir: Path | str | None = None,
     ) -> None:
+        gdir = (
+            Path(str(ginger_dir).strip())
+            if ginger_dir is not None and str(ginger_dir).strip()
+            else None
+        )
         self._enqueue(
             _WorkerCmd(
                 kind="configure",
@@ -291,6 +318,7 @@ class DetectionWorker:
                 process_names=tuple(process_names),
                 debug_enabled=bool(debug_log_enabled),
                 debug_path=debug_log_path,
+                ginger_dir=gdir,
             ),
             wake=True,
         )
@@ -303,6 +331,10 @@ class DetectionWorker:
 
     def reset_states(self) -> None:
         self._enqueue(_WorkerCmd(kind="reset"), wake=True)
+
+    def clear_submission_dedup(self) -> None:
+        """Forget recent submissions (after Undo) so a genuine re-submit counts."""
+        self._enqueue(_WorkerCmd(kind="clear_dedup"), wake=True)
 
     def force_scan(self) -> None:
         self._wake.set()
@@ -364,6 +396,10 @@ class DetectionWorker:
                 self.pipeline.debug_logger.configure(
                     enabled=cmd.debug_enabled, log_path=cmd.debug_path
                 )
+                if cmd.ginger_dir is not None and self.pipeline.telemetry is not None:
+                    self.pipeline.telemetry.set_ginger_dir(cmd.ginger_dir)
+                if cmd.debug_enabled and self.pipeline.telemetry is not None:
+                    self.pipeline.telemetry.log_metadata_summary()
             elif cmd.kind == "set_active":
                 for st in self.pipeline.states_by_hwnd.values():
                     if st.window_key == cmd.window_key:
@@ -372,6 +408,8 @@ class DetectionWorker:
                             st.cleared_cue_signature = None
             elif cmd.kind == "reset":
                 self.pipeline.reset_all_states()
+            elif cmd.kind == "clear_dedup":
+                self.pipeline.clear_submission_dedup()
 
     def _publish_snapshot(self, focus_snap: FocusSnapshot) -> None:
         views: dict[str, HwndStateView] = {}
@@ -387,11 +425,13 @@ class DetectionWorker:
                 pending_submit_check=st.pending_submit_check,
                 downloading=st.downloading_seen,
                 awaiting_confirm=st.confirmation_visible,
-                submitting=st.submitting_seen,
+                submitting=st.submitting_seen or st.submitting_active,
             )
+        hist = self.pipeline.task_history
         with self._state_lock:
             self._latest_focus = focus_snap
             self._latest_states = views
+            self._latest_task_history = hist
             self._any_pending_submit = any_pending
 
     def _run_loop(self) -> None:

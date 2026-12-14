@@ -80,10 +80,10 @@ class EdgeCaseHardeningTests(unittest.TestCase):
                 self.assertIsNotNone(self.t.open_task_for(wk))
 
         m = self.t.day_metrics(DAY)
-        self.assertAlmostEqual(m.unfocused_s, 90.0)
-        # 12 s pre-action hover (< 180 s idle threshold) followed by counting input -> 0 s Idle
+        # 90 s unfocused + 12 s pre-action hover after refocus (never credited as Active)
+        self.assertAlmostEqual(m.unfocused_s, 102.0)
         self.assertAlmostEqual(m.idle_s, 0.0)
-        self.assertAlmostEqual(m.active_s, 120.0)
+        self.assertAlmostEqual(m.active_s, 108.0)
 
     def test_auto_download_toggle_on_vs_off_and_double_ctrl_a_debounce(self):
         w1, l1 = "hwnd:701", "W1"

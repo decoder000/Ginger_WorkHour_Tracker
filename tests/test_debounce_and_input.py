@@ -1,8 +1,20 @@
 import unittest
 
 from ginger_tracker.debounce import Debouncer
-from ginger_tracker.input_rules import EventKind, Hotkey, InputClassifier, RawInput
-from ginger_tracker.input_rules import VK_A, VK_D, VK_LCONTROL, VK_LMENU, VK_T
+from ginger_tracker.input_rules import (
+    EventKind,
+    Hotkey,
+    InputClassifier,
+    RawInput,
+    VK_A,
+    VK_D,
+    VK_F4,
+    VK_LCONTROL,
+    VK_LMENU,
+    VK_LWIN,
+    VK_T,
+    VK_TAB,
+)
 
 
 class DebounceTests(unittest.TestCase):
@@ -100,6 +112,14 @@ class InputRuleTests(unittest.TestCase):
         c = InputClassifier(ctrl_probe=lambda: True, alt_probe=lambda: False)
         c.reset()  # e.g. focus switched between Ginger windows while Ctrl remained held
         self.assertIs(c.classify(ev(EventKind.KEY_DOWN, vk=VK_A)).hotkey, Hotkey.SUBMIT_MAP)
+
+    def test_window_switch_and_system_keys_do_not_count_as_workspace_input(self):
+        # Bare Alt, Alt+Tab, Alt+F4, and Win key must not start active worktime
+        self.assertFalse(self._press(VK_LMENU).counts)
+        self.assertFalse(self._press(VK_TAB).counts)
+        self.assertFalse(self._press(VK_F4).counts)
+        self.c.classify(ev(EventKind.KEY_UP, vk=VK_LMENU))
+        self.assertFalse(self._press(VK_LWIN).counts)
 
 
 if __name__ == "__main__":

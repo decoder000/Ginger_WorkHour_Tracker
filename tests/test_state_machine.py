@@ -17,12 +17,17 @@ class StateTransitionTests(unittest.TestCase):
         self.assertIs(sm_started(True).state, TimerState.IDLE)
         self.assertIs(sm_started(False).state, TimerState.UNFOCUSED)
 
-    def test_first_action_within_timeout_is_active_and_past_timeout_is_idle(self):
+    def test_first_action_starts_active_strictly_at_interaction_time(self):
         sm = sm_started()  # timeout=180.0
+        # Sitting focused for 10 s before first interaction never credits Active time
         self.assertTrue(sm.activity(T0 + 10))
         self.assertIs(sm.state, TimerState.ACTIVE)
         self.assertAlmostEqual(sm.totals[Bucket.IDLE], 0)
-        self.assertAlmostEqual(sm.totals[Bucket.ACTIVE], 10)
+        self.assertAlmostEqual(sm.totals[Bucket.ACTIVE], 0)
+        self.assertAlmostEqual(sm.totals[Bucket.UNFOCUSED], 10)
+        # Subsequent work after interaction DOES credit Active time
+        self.assertTrue(sm.activity(T0 + 25))
+        self.assertAlmostEqual(sm.totals[Bucket.ACTIVE], 15)
 
         sm_late = sm_started(timeout=180.0)
         self.assertTrue(sm_late.activity(T0 + 200))
@@ -77,10 +82,11 @@ class StateTransitionTests(unittest.TestCase):
         sm.set_focus(True, T0 + 80)
         self.assertIs(sm.state, TimerState.IDLE)
         self.assertAlmostEqual(sm.totals[Bucket.UNFOCUSED], 60)
-        sm.activity(T0 + 90)  # 10 s after refocus (< 180 s idle threshold) -> Active
-        sm.stop(T0 + 100)
+        sm.activity(T0 + 90)  # 10 s waiting after refocus is NOT credited as Active
+        sm.stop(T0 + 100)     # 10 s of genuine work after interaction IS Active
         self.assertAlmostEqual(sm.totals[Bucket.IDLE], 0)
-        self.assertAlmostEqual(sm.totals[Bucket.ACTIVE], 40)
+        self.assertAlmostEqual(sm.totals[Bucket.ACTIVE], 30)
+        self.assertAlmostEqual(sm.totals[Bucket.UNFOCUSED], 70)
 
     def test_sub_threshold_focus_without_action_never_pollutes_idle(self):
         sm = sm_started(True, timeout=180.0)

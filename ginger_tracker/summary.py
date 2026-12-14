@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .ginger_telemetry import TaskHistoryMetrics
 from .metrics import DailyMetrics
 from .timeutil import fmt_duration, fmt_hms
 
@@ -11,7 +12,9 @@ def _fmt_hours_num(hours: float) -> str:
     return txt or "0"
 
 
-def format_shift_summary(m: DailyMetrics) -> str:
+def format_shift_summary(
+    m: DailyMetrics, *, task_history: TaskHistoryMetrics | None = None
+) -> str:
     """Return a clean, paste-ready plain-text shift summary for ``m``."""
     pace = "--" if m.maps_per_active_hour is None else f"{m.maps_per_active_hour:.2f} maps/hr"
     avg_cycle = "--" if m.avg_cycle_s is None else fmt_duration(m.avg_cycle_s)
@@ -50,4 +53,12 @@ def format_shift_summary(m: DailyMetrics) -> str:
             f"Unfocused {fmt_hms(m.unfocused_s)}"
         ),
     ]
+    if task_history is not None and (
+        task_history.submitted or task_history.under_review or task_history.approved
+    ):
+        lines.append(
+            f"Task History   : Submitted {task_history.submitted}  |  "
+            f"Under Review {task_history.under_review}  |  "
+            f"Approved {task_history.approved}"
+        )
     return "\n".join(lines)

@@ -22,9 +22,10 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .config import Settings
+from .ginger_telemetry import TaskHistoryMetrics
 from .state_machine import Bucket, Credit
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -102,7 +103,19 @@ MIGRATION_V3 = """
 DELETE FROM settings WHERE key IN ('daily_target', 'daily_target_minutes');
 """
 
-MIGRATIONS = {1: SCHEMA, 2: MIGRATION_V2, 3: MIGRATION_V3}
+# v4: persist daily Ginger Task History counters (Submitted, Under Review, Approved).
+MIGRATION_V4 = """
+CREATE TABLE IF NOT EXISTS task_history (
+    day          TEXT    PRIMARY KEY,
+    submitted    INTEGER NOT NULL DEFAULT 0,
+    under_review INTEGER NOT NULL DEFAULT 0,
+    approved     INTEGER NOT NULL DEFAULT 0,
+    source       TEXT    NOT NULL DEFAULT '',
+    updated_at   REAL    NOT NULL DEFAULT 0
+);
+"""
+
+MIGRATIONS = {1: SCHEMA, 2: MIGRATION_V2, 3: MIGRATION_V3, 4: MIGRATION_V4}
 
 
 @dataclass
@@ -397,6 +410,39 @@ class Storage:
             "SELECT * FROM submissions WHERE day=? ORDER BY submitted_at, id", (day,))
         return [s for s in (_sub(r) for r in rows) if s is not None]
 
+    def load_task_history(self, day: str) -> TaskHistoryMetrics:
+        row = self.conn.execute(
+            "SELECT submitted, under_review, approved, source, updated_at FROM task_history WHERE day=?",
+            (day,),
+        ).fetchone()
+        if row is None:
+            return TaskHistoryMetrics()
+        return TaskHistoryMetrics(
+            submitted=max(0, int(row["submitted"] or 0)),
+            under_review=max(0, int(row["under_review"] or 0)),
+            approved=max(0, int(row["approved"] or 0)),
+            source=str(row["source"] or ""),
+            updated_at=float(row["updated_at"] or 0.0),
+        )
+
+    def save_task_history(self, day: str, metrics: TaskHistoryMetrics) -> None:
+        with self.transaction() as c:
+            c.execute(
+                "INSERT INTO task_history(day, submitted, under_review, approved, source, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(day) DO UPDATE SET "
+                "submitted=excluded.submitted, under_review=excluded.under_review, "
+                "approved=excluded.approved, source=excluded.source, updated_at=excluded.updated_at",
+                (
+                    day,
+                    max(0, int(metrics.submitted)),
+                    max(0, int(metrics.under_review)),
+                    max(0, int(metrics.approved)),
+                    str(metrics.source or ""),
+                    float(metrics.updated_at or 0.0),
+                ),
+            )
+
     def reset_day(
         self,
         day: str,
@@ -416,6 +462,7 @@ class Storage:
             ]
             c.execute("DELETE FROM submissions WHERE day=?", (day,))
             c.execute("DELETE FROM time_buckets WHERE day=?", (day,))
+            c.execute("DELETE FROM task_history WHERE day=?", (day,))
             c.execute("UPDATE tasks SET status='replaced', ended_at=? WHERE status='open'", (ts,))
             for tid in task_ids:
                 still_ref = self.conn.execute(

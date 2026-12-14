@@ -293,7 +293,7 @@ class ThreeLayerPipelineLifecycleTests(unittest.TestCase):
         # Because UIA unambiguously read the confirmation dialog, OCR was still NOT needed!
         self.assertEqual(len(self.ocr.calls), 0)
 
-        # 5. User clicks "Yes" button -> UIA shows "Submitting..." overlay (still 0 maps while in progress!)
+        # 5. User clicks "Yes" button -> UIA shows "Submitting..." overlay -> +1 immediately (leading edge)
         self.clock.advance(0.4)
         self.pipeline.on_confirm_input(
             0x201, self.clock(), kind=EventKind.BUTTON_UP, button="left", pt=(550, 435)
@@ -303,10 +303,14 @@ class ThreeLayerPipelineLifecycleTests(unittest.TestCase):
         ]
         self._step_and_apply()
         self.assertTrue(st.submitting_seen)
-        self.assertEqual(self.t.day_metrics(DAY).net_maps, 0)
+        self.assertEqual(self.t.day_metrics(DAY).net_maps, 1)
+        # Same dialog visible on the next poll tick must NOT double-count
+        self.clock.advance(0.2)
+        self._step_and_apply()
+        self.assertEqual(self.t.day_metrics(DAY).net_maps, 1)
 
-        # 6. "Submitting" completes without error and workspace clears -> +1 map, has_active_task = False!
-        self.clock.advance(0.6)
+        # 6. "Submitting" completes without error and workspace clears -> still exactly 1 map
+        self.clock.advance(0.4)
         self.uia.nodes_by_hwnd[0x201] = [
             UiaNode(UIA_STATUS_BAR, name="Ready - No task loaded"),
             UiaNode(UIA_LIST, name="Tasks", automation_id="taskList"),
@@ -317,7 +321,7 @@ class ThreeLayerPipelineLifecycleTests(unittest.TestCase):
         self.assertEqual(self.t.day_metrics(DAY).net_maps, 1)
         sub = self.env.storage.submissions_for_day(DAY)[0]
         self.assertTrue(sub.topology_checked)
-        self.assertAlmostEqual(sub.cycle_seconds, 41.0)
+        self.assertAlmostEqual(sub.cycle_seconds, 40.4, places=4)
         self.assertEqual(len(self.ocr.calls), 0)
 
     def test_layer2_failure_falls_back_to_layer3_ocr_only_during_transitions(self) -> None:
@@ -343,10 +347,11 @@ class ThreeLayerPipelineLifecycleTests(unittest.TestCase):
         st = self.pipeline.state_for(0x301)
         self.assertFalse(st.has_active_task)
 
-        # Ctrl+A while has_active_task == False is ignored (no transition, 0 OCR, 0 maps)
-        self.assertFalse(self.pipeline.on_ctrl_a(0x301, self.clock()))
+        # Ctrl+A while has_active_task == False still arms the submit check (the task
+        # may predate tracker start) but never increments on its own: 0 maps.
+        self.assertTrue(self.pipeline.on_ctrl_a(0x301, self.clock()))
+        self.assertTrue(st.pending_submit_check)
         self._step_and_apply()
-        self.assertEqual(len(self.ocr.calls), 0)
         self.assertEqual(self.t.day_metrics(DAY).net_maps, 0)
 
         # User presses Ctrl+D -> enters after_ctrl_d transition -> Layer 3 OCR detects "Downloading..."
@@ -402,7 +407,7 @@ class ThreeLayerPipelineLifecycleTests(unittest.TestCase):
         self.clock.advance(0.3)
         self._step_and_apply()
         self.assertTrue(st.submitting_seen)
-        self.assertEqual(self.t.day_metrics(DAY).net_maps, 0)
+        self.assertEqual(self.t.day_metrics(DAY).net_maps, 1)
 
         self.ocr.text_by_hwnd[0x301] = "Workspace empty - Press Ctrl+D"
         self.clock.advance(0.35)

@@ -212,9 +212,10 @@ class TimerStateMachine:
         self._check_idle(now)
         if self.state is TimerState.IDLE:
             if self.awaiting_action:
-                # Action arrived within idle_timeout_s of focusing Ginger:
-                # pre-action visual inspection gap becomes Active, not Idle.
-                self._credit(Bucket.ACTIVE, self.checkpoint, now)
+                # Pre-action open/focus waiting time before the first genuine
+                # interaction is NEVER credited as Active worktime (nor as
+                # premature Idle below idle_timeout_s).
+                self._credit(Bucket.UNFOCUSED, self.checkpoint, now)
                 self.awaiting_action = False
             else:
                 self._credit(Bucket.IDLE, self.checkpoint, now)

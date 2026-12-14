@@ -24,7 +24,13 @@ from enum import Enum
 from typing import Callable, Iterable
 
 # Virtual-key codes (subset).
+VK_TAB = 0x09
 VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
+VK_CAPITAL = 0x14
+VK_SNAPSHOT = 0x2C
+VK_LWIN, VK_RWIN = 0x5B, 0x5C
+VK_F4 = 0x73
+VK_NUMLOCK, VK_SCROLL = 0x90, 0x91
 VK_LSHIFT, VK_RSHIFT = 0xA0, 0xA1
 VK_LCONTROL, VK_RCONTROL = 0xA2, 0xA3
 VK_LMENU, VK_RMENU = 0xA4, 0xA5
@@ -32,6 +38,9 @@ VK_A, VK_D, VK_T = 0x41, 0x44, 0x54
 
 CTRL_KEYS = frozenset({VK_CONTROL, VK_LCONTROL, VK_RCONTROL})
 ALT_KEYS = frozenset({VK_MENU, VK_LMENU, VK_RMENU})
+NON_WORKSPACE_SYSTEM_KEYS = frozenset(
+    {VK_LWIN, VK_RWIN, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL, VK_SNAPSHOT}
+)
 
 
 class EventKind(str, Enum):
@@ -106,6 +115,12 @@ class InputClassifier:
         if k is EventKind.KEY_DOWN:
             is_repeat = ev.vk in self.keys_down
             self.keys_down.add(ev.vk)
+            if ev.vk in ALT_KEYS:
+                return Classified(False, "modifier_only")
+            if ev.vk in NON_WORKSPACE_SYSTEM_KEYS:
+                return Classified(False, "system_key")
+            if self.alt_down and ev.vk in (VK_TAB, VK_F4):
+                return Classified(False, "window_switch")
             hotkey = None
             if (not is_repeat and ev.vk in HOTKEY_MAP and self.ctrl_down
                     and not self.alt_down):  # Ctrl+Alt is AltGr on many layouts

@@ -12,6 +12,7 @@ import math
 from dataclasses import asdict, dataclass, field, fields
 
 DEFAULT_PROCESS_NAME = "ginger-2025.exe"
+DEFAULT_GINGER_DIR = r"C:\Ginger 2026"
 VALID_THEMES = ("dark", "light")
 DEFAULT_WINDOW_SHAPE = "rectangle"
 VALID_SHAPES = ("rectangle", "square", "compact")
@@ -47,6 +48,9 @@ class Settings:
     # Write detected window titles, UIA strings, and OCR dialog hits to
     # %LOCALAPPDATA%\GingerTracker\detection_debug.log (off by default).
     detection_debug_log: bool = False
+    # Ginger installation folder to inspect in non-locking read-only mode
+    # (specifically user_conf, user, LOG, and root .gingerprop).
+    ginger_dir: str = DEFAULT_GINGER_DIR
 
     # ---- serialisation -------------------------------------------------
     def to_rows(self) -> dict[str, str]:
@@ -83,6 +87,8 @@ class Settings:
         self.backup_keep = max(1, int(self.backup_keep))
         self.flush_interval_s = max(0.5, float(self.flush_interval_s))
         self.detection_debug_log = bool(self.detection_debug_log)
+        raw_gdir = str(self.ginger_dir or "").strip()
+        self.ginger_dir = raw_gdir if raw_gdir else DEFAULT_GINGER_DIR
         self.process_names = [str(p).strip() for p in self.process_names if str(p).strip()]
         self.window_title_patterns = [str(p).strip() for p in self.window_title_patterns if str(p).strip()]
         if not self.process_names and not self.window_title_patterns:

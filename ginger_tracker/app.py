@@ -24,9 +24,10 @@ import tkinter as tk
 import tkinter.font as tkfont
 import weakref
 from dataclasses import replace
+from pathlib import Path
 
 from .anim import AnimationController, ClockFn, lerp_hex
-from .config import DEFAULT_WINDOW_SHAPE, VALID_SHAPES
+from .config import DEFAULT_GINGER_DIR, DEFAULT_WINDOW_SHAPE, VALID_SHAPES
 from .detection import DetectionDebugLogger
 from .export import export_files
 from .focus import UNFOCUSED_SNAPSHOT, FocusSnapshot
@@ -802,6 +803,9 @@ class TrackerApp:
             "paused": "00:00:00",
             "maps_detail": "0",
             "rate": "--/hr",
+            "hist_submitted": "0",
+            "hist_under_review": "0",
+            "hist_approved": "0",
         }
         self.d_vars: dict[str, tk.StringVar] = {
             k: tk.StringVar(value=v) for k, v in _d_defaults.items()
@@ -810,10 +814,12 @@ class TrackerApp:
         self.target_hours_var = tk.StringVar(value=_fmt_num(s.target_hours))
         self.proc_filter_var = tk.StringVar(value=", ".join(s.process_names))
         self.title_filter_var = tk.StringVar(value=", ".join(s.window_title_patterns))
+        self.ginger_dir_var = tk.StringVar(value=s.ginger_dir)
         self.idle_entry_var = tk.StringVar(value=_fmt_num(s.idle_timeout_s / 60.0))
         self.autodl_delay_var = tk.StringVar(value=_fmt_num(s.auto_download_delay_s))
 
         self._live_tracker.notify = self._set_status
+        self._live_tracker.debug_log = self._debug_logger.log_event
         self.shell: tk.Frame | None = None
         self.details_toggle: ChevronToggle | None = None
 
@@ -827,6 +833,7 @@ class TrackerApp:
                 sandbox_hwnds=self.detector.sandbox_hwnds,
                 debug_log_path=self.paths.detection_debug_log,
                 debug_log_enabled=s.detection_debug_log,
+                ginger_dir=Path(s.ginger_dir) if s.ginger_dir else None,
             ).start(wait_first_scan=0.35)
             self.focus_snap = self.worker.focus_snapshot
 
@@ -1590,6 +1597,40 @@ class TrackerApp:
         tk.Frame(grid_outer, bg=p.border, width=1).grid(row=0, column=1, rowspan=3, sticky="ns")
         tk.Frame(grid_outer, bg=p.border, height=1).grid(row=1, column=0, columnspan=3, sticky="ew")
 
+        # Compact 3-column Task History strip (Submitted | Under Review | Approved)
+        hist_outer = tk.Frame(
+            pane, bg=p.border, highlightthickness=1, highlightbackground=p.border
+        )
+        hist_outer.pack(fill="x", pady=(6 if narrow else SPACE_8, 0))
+        hist_outer.grid_columnconfigure(0, weight=1, uniform="hist_col")
+        hist_outer.grid_columnconfigure(2, weight=1, uniform="hist_col")
+        hist_outer.grid_columnconfigure(4, weight=1, uniform="hist_col")
+        hist_px = 6 if narrow else 10
+        hist_py = 5 if narrow else 7
+        for col_idx, (h_title, h_key) in (
+            (0, ("Submitted", "hist_submitted")),
+            (2, ("Under Review", "hist_under_review")),
+            (4, ("Approved", "hist_approved")),
+        ):
+            h_cell = tk.Frame(hist_outer, bg=p.elevated, padx=hist_px, pady=hist_py)
+            h_cell.grid(row=0, column=col_idx, sticky="nsew")
+            tk.Label(
+                h_cell,
+                text=h_title,
+                font=ty.caption_small,
+                fg=p.text_secondary,
+                bg=p.elevated,
+            ).pack(anchor="w")
+            tk.Label(
+                h_cell,
+                textvariable=self.d_vars[h_key],
+                font=ty.num_regular,
+                fg=p.text_primary,
+                bg=p.elevated,
+            ).pack(anchor="w", pady=(1, 0))
+        tk.Frame(hist_outer, bg=p.border, width=1).grid(row=0, column=1, sticky="ns")
+        tk.Frame(hist_outer, bg=p.border, width=1).grid(row=0, column=3, sticky="ns")
+
         tk.Label(
             pane,
             textvariable=self.windows_var,
@@ -1982,7 +2023,7 @@ class TrackerApp:
         e_hours.bind("<Return>", lambda _e: self._guard(self._save_preferences)())
 
         # Row 4: Idle Timeout (mins) & Auto-DL Delay (secs)
-        r4 = _form_row(add_divider=False)
+        r4 = _form_row(add_divider=True)
         tk.Label(
             r4, text="Timers", font=ty.ui, fg=p.text_primary, bg=p.elevated
         ).pack(side="left")
@@ -2010,6 +2051,21 @@ class TrackerApp:
             fg=p.text_secondary,
             bg=p.elevated,
         ).pack(side="right", padx=(0, 4 if narrow else 6))
+
+        # Row 5: Ginger Installation Folder (default C:\Ginger 2026)
+        r5 = _form_row(add_divider=False)
+        tk.Label(
+            r5,
+            text="Ginger Dir" if narrow else "Ginger Folder",
+            font=ty.ui,
+            fg=p.text_primary,
+            bg=p.elevated,
+        ).pack(side="left")
+        e_gdir = self._themed_entry(
+            r5, self.ginger_dir_var, width=18 if narrow else 30, numeric=False
+        )
+        e_gdir.pack(side="right")
+        e_gdir.bind("<Return>", lambda _e: self._guard(self._save_preferences)())
 
         self.filter_test_lbl = tk.Label(
             pane,
@@ -2312,6 +2368,7 @@ class TrackerApp:
         self.target_hours_var.set(_fmt_num(s.target_hours))
         self.proc_filter_var.set(", ".join(s.process_names))
         self.title_filter_var.set(", ".join(s.window_title_patterns))
+        self.ginger_dir_var.set(s.ginger_dir)
         self.idle_entry_var.set(_fmt_num(s.idle_timeout_s / 60.0))
         self.autodl_delay_var.set(_fmt_num(s.auto_download_delay_s))
 
@@ -2557,6 +2614,7 @@ class TrackerApp:
                 settings=test_settings,
                 clock=self._live_tracker.clock,
                 notify=self._set_status,
+                debug_log=self._debug_logger.log_event,
             )
             self.detector.invalidate_cache()
             if self.worker is not None:
@@ -2643,16 +2701,16 @@ class TrackerApp:
         if self._test_tracker is not None:
             self._test_tracker.update_settings(replace(updated))
         self.debug_log_toggle.set_checked(new_state)
+        self._debug_logger.configure(
+            enabled=new_state, log_path=self.paths.detection_debug_log
+        )
         if self.worker is not None:
             self.worker.configure(
                 title_patterns=updated.window_title_patterns,
                 process_names=updated.process_names,
                 debug_log_enabled=new_state,
                 debug_log_path=self.paths.detection_debug_log,
-            )
-        else:
-            self._debug_logger.configure(
-                enabled=new_state, log_path=self.paths.detection_debug_log
+                ginger_dir=updated.ginger_dir,
             )
         self._set_status(f"Detection debug log {'on' if new_state else 'off'}")
 
@@ -2661,6 +2719,8 @@ class TrackerApp:
         if sub is None:
             self._set_status("Nothing to undo")
             return
+        if self.worker is not None:
+            self.worker.clear_submission_dedup()
         if self.worker is not None and sub.task_id is not None:
             reopened = self.tracker.storage.get_task(sub.task_id)
             if reopened is not None and reopened.status == "open" and reopened.window_key:
@@ -2691,6 +2751,7 @@ class TrackerApp:
         if not titles and not procs:
             self._set_status("Specify a target process (e.g. ginger-2025.exe) or title")
             return
+        gdir = self.ginger_dir_var.get().strip() or DEFAULT_GINGER_DIR
         new_settings = replace(
             self._live_tracker.settings,
             target_hours=target_h,
@@ -2698,6 +2759,7 @@ class TrackerApp:
             auto_download_delay_s=max(0.0, autodl_delay),
             window_title_patterns=titles,
             process_names=procs,
+            ginger_dir=gdir,
             theme=self.palette.name,
             window_shape=self.window_shape,
         )
@@ -2705,6 +2767,7 @@ class TrackerApp:
         self.target_hours_var.set(_fmt_num(new_settings.target_hours))
         self.idle_entry_var.set(_fmt_num(new_settings.idle_timeout_s / 60.0))
         self.autodl_delay_var.set(_fmt_num(new_settings.auto_download_delay_s))
+        self.ginger_dir_var.set(new_settings.ginger_dir)
         self._live_tracker.update_settings(new_settings)
         if self._test_tracker is not None:
             self._test_tracker.update_settings(replace(new_settings))
@@ -2715,6 +2778,7 @@ class TrackerApp:
                 process_names=new_settings.process_names,
                 debug_log_enabled=new_settings.detection_debug_log,
                 debug_log_path=self.paths.detection_debug_log,
+                ginger_dir=new_settings.ginger_dir,
             )
         matches = self.detector.scan_matching_windows()
         self._ui_cache.clear()
@@ -2755,7 +2819,9 @@ class TrackerApp:
             )
 
     def _copy_shift_summary(self) -> None:
-        summary = format_shift_summary(self.tracker.day_metrics())
+        summary = format_shift_summary(
+            self.tracker.day_metrics(), task_history=self.tracker.task_history()
+        )
         self.root.clipboard_clear()
         self.root.clipboard_append(summary)
         self.root.update_idletasks()
@@ -2857,6 +2923,9 @@ class TrackerApp:
                 actions = self.worker.drain_actions()
                 if actions:
                     apply_detection_actions(active_tracker, actions)
+                w_hist = self.worker.task_history
+                if w_hist.submitted or w_hist.under_review or w_hist.approved:
+                    active_tracker.update_task_history(w_hist)
                 self.focus_snap = self.worker.focus_snapshot
             else:
                 self.focus_snap = self.detector.poll()
@@ -2915,17 +2984,18 @@ class TrackerApp:
             state = t.state
 
             # 1. Anti-aliased status dot + smooth sans-serif status label.
-            # While focused and below the configured idle threshold (awaiting_action),
-            # show "Focused" rather than prematurely displaying "Idle".
+            # While focused and waiting for genuine map interaction (awaiting_action),
+            # show hollow accent dot + "Focused" (secondary text) so it is clearly
+            # distinguished from solid-green "Active" (timer counting).
             if state is TimerState.IDLE and t.sm.awaiting_action:
-                base_label, dot_col, dot_hollow = "Focused", p.accent, False
+                base_label, dot_col, dot_hollow = "Focused", p.accent, True
             else:
                 st = p.status[state]
                 base_label, dot_col, dot_hollow = st.label, st.dot, st.hollow
             label_txt = f"{base_label} · Test" if self.test_mode else base_label
             label_fg = (
                 p.text_primary
-                if (state is TimerState.ACTIVE or (state is TimerState.IDLE and t.sm.awaiting_action))
+                if state is TimerState.ACTIVE
                 else p.text_secondary
             )
             self._set_cached(
@@ -3061,6 +3131,14 @@ class TrackerApp:
                     self.d_vars["paused"].set(paused_hms)
                     self.d_vars["maps_detail"].set(str(m.net_maps))
                     self.d_vars["rate"].set(pace_detail)
+                    th = t.task_history()
+                    if self.worker is not None:
+                        wh = self.worker.task_history
+                        if wh.submitted or wh.under_review or wh.approved:
+                            th = wh
+                    self.d_vars["hist_submitted"].set(str(th.submitted))
+                    self.d_vars["hist_under_review"].set(str(th.under_review))
+                    self.d_vars["hist_approved"].set(str(th.approved))
 
                     last_sub = t.storage.last_live_submission()
                     if last_sub and last_sub.rework:
@@ -3152,6 +3230,7 @@ class TrackerApp:
             if self.test_mode:
                 self.set_test_mode(False)
             self._live_tracker.notify = None
+            self._live_tracker.debug_log = None
             self.sandbox.on_change = lambda: None
             self._live_tracker.shutdown()
             self.icons.clear()
