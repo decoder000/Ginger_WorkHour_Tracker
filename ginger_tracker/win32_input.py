@@ -43,6 +43,7 @@ from .focus import (
 from .input_rules import (
     ALT_KEYS,
     CTRL_KEYS,
+    VK_ESCAPE,
     Classified,
     EventKind,
     InputClassifier,
@@ -66,6 +67,7 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 GW_OWNER = 4
+GA_ROOT = 2
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
 WS_POPUP = 0x80000000
@@ -252,6 +254,52 @@ def _any_vk_physically_down(vks: frozenset[int]) -> bool:
     return any(bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in vks)
 
 
+def _root_hwnd_at_point(pt: tuple[int, int]) -> int:
+    """Resolve the top-level root HWND under screen coordinates ``pt``."""
+    if not IS_WINDOWS:
+        return 0
+    try:
+        h = int(user32.WindowFromPoint(wintypes.POINT(pt[0], pt[1])) or 0)
+        if not h:
+            return 0
+        root = int(user32.GetAncestor(h, GA_ROOT) or 0)
+        return root or h
+    except Exception:
+        return 0
+
+
+def _pid_for_hwnd(hwnd: int) -> int:
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    pid = wintypes.DWORD(0)
+    try:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _same_window_family(hwnd_a: int, hwnd_b: int) -> bool:
+    """Return True if ``hwnd_a`` and ``hwnd_b`` are the same window, share an
+    owner relationship, or belong to the same process (e.g. a Qt dialog popup)."""
+    if not hwnd_a or not hwnd_b:
+        return False
+    if hwnd_a == hwnd_b:
+        return True
+    if not IS_WINDOWS:
+        return False
+    try:
+        if int(user32.GetWindow(hwnd_a, GW_OWNER) or 0) == hwnd_b:
+            return True
+        if int(user32.GetWindow(hwnd_b, GW_OWNER) or 0) == hwnd_a:
+            return True
+    except Exception:
+        pass
+    pid_a = _pid_for_hwnd(hwnd_a)
+    pid_b = _pid_for_hwnd(hwnd_b)
+    return bool(pid_a and pid_a == pid_b)
+
+
 def _toolhelp_exe_for_pid(pid: int) -> str:
     """Fallback process executable name lookup via Toolhelp32 snapshot."""
     if not IS_WINDOWS or pid <= 0:
@@ -305,12 +353,30 @@ class InputHookThread(threading.Thread):
 
     def _emit(self, raw: RawInput, pt: tuple[int, int] | None = None, click_hwnd: int = 0) -> None:
         fg_hwnd = int(user32.GetForegroundWindow() or 0) if IS_WINDOWS else 0
-        hwnd = click_hwnd or fg_hwnd
         if fg_hwnd != self._last_hwnd:
             self.classifier.keys_down.clear()
+            self.classifier.buttons_down.clear()
             self._last_hwnd = fg_hwnd
+
+        # For mouse input, require the cursor target window to belong to the
+        # active foreground window's family. This ensures taskbar clicks,
+        # external window clicks, and focus-activating clicks onto an unfocused
+        # Ginger window never start the active worktimer.
+        is_mouse = raw.kind in (
+            EventKind.BUTTON_DOWN,
+            EventKind.BUTTON_UP,
+            EventKind.WHEEL,
+            EventKind.MOUSE_MOVE,
+        )
+        if is_mouse and click_hwnd and fg_hwnd and not _same_window_family(click_hwnd, fg_hwnd):
+            if raw.kind is EventKind.BUTTON_UP and raw.button:
+                self.classifier.buttons_down.discard(raw.button)
+            return
+
+        hwnd = click_hwnd or fg_hwnd
         c = self.classifier.classify(raw)
-        if not (c.counts or c.hotkey):
+        is_cancel_key = raw.kind is EventKind.KEY_DOWN and raw.vk == VK_ESCAPE
+        if not (c.counts or c.hotkey or is_cancel_key):
             return
         if c.reason == "drag":
             if raw.ts - self._last_drag < DRAG_THROTTLE_S:
@@ -359,16 +425,32 @@ class InputHookThread(threading.Thread):
                 pt = (int(ms.pt.x), int(ms.pt.y))
                 if w_param == WM_MOUSEMOVE:
                     if self.classifier.buttons_down and (now - self._last_drag >= DRAG_THROTTLE_S):
-                        self._emit(RawInput(EventKind.MOUSE_MOVE, now, injected=injected), pt=pt)
+                        self._emit(
+                            RawInput(EventKind.MOUSE_MOVE, now, injected=injected),
+                            pt=pt,
+                            click_hwnd=_root_hwnd_at_point(pt),
+                        )
                 elif w_param in _BUTTON_MSGS:
                     kind, button = _BUTTON_MSGS[w_param]
-                    self._emit(RawInput(kind, now, button=button, injected=injected), pt=pt)
+                    self._emit(
+                        RawInput(kind, now, button=button, injected=injected),
+                        pt=pt,
+                        click_hwnd=_root_hwnd_at_point(pt),
+                    )
                 elif w_param in (WM_XBUTTONDOWN, WM_XBUTTONUP):
                     button = "x1" if (ms.mouseData >> 16) & 0xFFFF == 1 else "x2"
                     kind = EventKind.BUTTON_DOWN if w_param == WM_XBUTTONDOWN else EventKind.BUTTON_UP
-                    self._emit(RawInput(kind, now, button=button, injected=injected), pt=pt)
+                    self._emit(
+                        RawInput(kind, now, button=button, injected=injected),
+                        pt=pt,
+                        click_hwnd=_root_hwnd_at_point(pt),
+                    )
                 elif w_param in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
-                    self._emit(RawInput(EventKind.WHEEL, now, injected=injected), pt=pt)
+                    self._emit(
+                        RawInput(EventKind.WHEEL, now, injected=injected),
+                        pt=pt,
+                        click_hwnd=_root_hwnd_at_point(pt),
+                    )
         except Exception:
             log.exception("mouse hook error")
         return user32.CallNextHookEx(None, n_code, w_param, l_param)

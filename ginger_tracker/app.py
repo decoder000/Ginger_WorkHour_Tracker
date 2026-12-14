@@ -2855,11 +2855,14 @@ class TrackerApp:
                     exe_path=w.exe_path,
                     matching_windows=w_snap.matching_windows,
                 )
-        if w_snap.focused:
-            # Owned popup dialog or child HWND of the active Ginger window
-            return w_snap
-        self.worker.force_scan()
-        return self.detector.inspect_hwnd(hwnd)
+        # Never blindly assume an unknown HWND belongs to Ginger even if
+        # w_snap.focused is True (e.g. taskbar clicks or external windows).
+        # detector.inspect_hwnd resolves owned Ginger popups to focused=True
+        # and external windows to UNFOCUSED_SNAPSHOT.
+        inspected = self.detector.inspect_hwnd(hwnd)
+        if not inspected.focused:
+            self.worker.force_scan()
+        return inspected
 
     def _cancel_after_id(self, attr: str) -> None:
         aid = getattr(self, attr, None)

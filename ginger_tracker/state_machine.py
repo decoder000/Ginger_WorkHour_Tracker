@@ -81,6 +81,7 @@ class TimerStateMachine:
         self.awaiting_action = False
         self.checkpoint = 0.0
         self.last_activity = 0.0
+        self.focus_entered_at = 0.0
         self.last_seen = 0.0
         self.totals = empty_totals()
         self._pending: list[Credit] = []
@@ -106,6 +107,8 @@ class TimerStateMachine:
             self.state = new
 
     def _idle_deadline(self) -> float:
+        if self.state is TimerState.IDLE and self.awaiting_action:
+            return self.focus_entered_at + self.idle_timeout_s
         return self.last_activity + self.idle_timeout_s
 
     def _check_idle(self, now: float) -> None:
@@ -162,7 +165,7 @@ class TimerStateMachine:
                 # instant, skip the gap, and resume as focused standby/unfocused.
                 self._settle(self.last_seen)
                 self.checkpoint = now
-                self.last_activity = now
+                self.focus_entered_at = now
                 if self.state is TimerState.ACTIVE:
                     self.awaiting_action = self.focused
                     self._set_state(TimerState.IDLE, now)
@@ -180,7 +183,8 @@ class TimerStateMachine:
         self.focused = focused
         self.awaiting_action = bool(focused)
         self.checkpoint = now
-        self.last_activity = now
+        self.focus_entered_at = now if focused else 0.0
+        self.last_activity = 0.0
         self.last_seen = now
         self._set_state(TimerState.IDLE if focused else TimerState.UNFOCUSED, now)
 
@@ -236,7 +240,7 @@ class TimerStateMachine:
             return
         self._settle(now)
         if focused:
-            self.last_activity = now
+            self.focus_entered_at = now
             self.awaiting_action = True
             self._set_state(TimerState.IDLE, now)
         else:
@@ -257,7 +261,7 @@ class TimerStateMachine:
             return
         self._settle(now)
         if self.focused:
-            self.last_activity = now
+            self.focus_entered_at = now
             self.awaiting_action = True
             self._set_state(TimerState.IDLE, now)
         else:
@@ -313,6 +317,7 @@ class TimerStateMachine:
             "awaiting_action": self.awaiting_action,
             "checkpoint": self.checkpoint,
             "last_activity": self.last_activity,
+            "focus_entered_at": self.focus_entered_at,
             "idle_timeout_s": self.idle_timeout_s,
         }
 
@@ -322,14 +327,15 @@ class TimerStateMachine:
         m.state = TimerState(snap.get("state", "stopped"))
         m.focused = bool(snap.get("focused", False))
         m.checkpoint = float(snap.get("checkpoint", 0.0))
-        m.last_activity = float(snap.get("last_activity", m.checkpoint))
+        m.last_activity = float(snap.get("last_activity", 0.0))
+        m.focus_entered_at = float(snap.get("focus_entered_at", m.checkpoint))
         if "awaiting_action" in snap:
             m.awaiting_action = bool(snap.get("awaiting_action", False))
         else:
             m.awaiting_action = (
                 m.state is TimerState.IDLE
                 and m.focused
-                and (m.checkpoint - m.last_activity) < m.idle_timeout_s
+                and (m.checkpoint - m.focus_entered_at) < m.idle_timeout_s
             )
         m.last_seen = m.checkpoint
         return m

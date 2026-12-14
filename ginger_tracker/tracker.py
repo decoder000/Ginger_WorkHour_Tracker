@@ -416,7 +416,8 @@ class Tracker:
             for b in self.sm.totals:
                 self.sm.totals[b] = 0.0
             self.sm.checkpoint = now
-            self.sm.last_activity = now
+            self.sm.focus_entered_at = now if self.sm.focused else 0.0
+            self.sm.last_activity = 0.0
             if self.sm.state in (TimerState.ACTIVE, TimerState.IDLE):
                 if self.sm.focused:
                     self.sm.state = TimerState.IDLE
@@ -477,7 +478,7 @@ class Tracker:
             self.sm.state is TimerState.IDLE
             and not self.sm.awaiting_action
             and self.sm.focused
-            and (now - self.sm.last_activity) < settings.idle_timeout_s
+            and (now - self.sm.focus_entered_at) < settings.idle_timeout_s
         ):
             self.sm.awaiting_action = True
         self.sm.tick(now)

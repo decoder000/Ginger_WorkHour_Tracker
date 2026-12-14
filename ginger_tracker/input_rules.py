@@ -27,6 +27,7 @@ from typing import Callable, Iterable
 VK_TAB = 0x09
 VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
 VK_CAPITAL = 0x14
+VK_ESCAPE = 0x1B
 VK_SNAPSHOT = 0x2C
 VK_LWIN, VK_RWIN = 0x5B, 0x5C
 VK_F4 = 0x73
@@ -41,6 +42,7 @@ ALT_KEYS = frozenset({VK_MENU, VK_LMENU, VK_RMENU})
 NON_WORKSPACE_SYSTEM_KEYS = frozenset(
     {VK_LWIN, VK_RWIN, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL, VK_SNAPSHOT}
 )
+WINDOW_SWITCH_KEYS = frozenset({VK_TAB, VK_ESCAPE})
 
 
 class EventKind(str, Enum):
@@ -119,7 +121,7 @@ class InputClassifier:
                 return Classified(False, "modifier_only")
             if ev.vk in NON_WORKSPACE_SYSTEM_KEYS:
                 return Classified(False, "system_key")
-            if self.alt_down and ev.vk in (VK_TAB, VK_F4):
+            if ev.vk in WINDOW_SWITCH_KEYS or (self.alt_down and ev.vk == VK_F4):
                 return Classified(False, "window_switch")
             hotkey = None
             if (not is_repeat and ev.vk in HOTKEY_MAP and self.ctrl_down
@@ -137,8 +139,11 @@ class InputClassifier:
             return Classified(True, "button_press")
 
         if k is EventKind.BUTTON_UP:
+            was_down = (ev.button is None) or (ev.button in self.buttons_down)
             if ev.button:
                 self.buttons_down.discard(ev.button)
+            if not was_down:
+                return Classified(False, "unmatched_button_release")
             return Classified(True, "button_release")
 
         if k is EventKind.WHEEL:

@@ -15,7 +15,9 @@ Verifies that:
 """
 
 import gc
+import queue
 import unittest
+from unittest.mock import patch
 
 from ginger_tracker.app import TrackerApp
 from ginger_tracker.detection import DetectionDebugLogger
@@ -23,10 +25,13 @@ from ginger_tracker.input_rules import (
     EventKind,
     InputClassifier,
     RawInput,
+    VK_ESCAPE,
     VK_LMENU,
+    VK_LWIN,
     VK_TAB,
 )
 from ginger_tracker.state_machine import TimerState
+from ginger_tracker.win32_input import InputHookThread
 
 from .helpers import DAY, TrackerEnv
 
@@ -183,6 +188,55 @@ class InteractionGatedWorktimerTests(unittest.TestCase):
         finally:
             app.on_close()
             gc.collect()
+
+    def test_focus_never_sets_last_activity_and_stray_button_up_or_esc_tab_ignored(self) -> None:
+        self.t.start(focused=True, window_key="hwnd:101", window_label="W1")
+        # Opening / focusing Ginger must NOT populate last_activity
+        self.assertEqual(self.t.sm.last_activity, 0.0)
+
+        # Stray WM_LBUTTONUP (e.g. releasing a taskbar or desktop launch click after
+        # Ginger already became foreground) must NOT start active worktime
+        self._feed(EventKind.BUTTON_UP, button="left")
+        # Standalone Tab, Esc, Alt, Win must NOT start active worktime
+        for vk in (VK_TAB, VK_ESCAPE, VK_LMENU, VK_LWIN):
+            self._feed(EventKind.KEY_DOWN, vk=vk)
+            self._feed(EventKind.KEY_UP, vk=vk)
+
+        self.clock.advance(25.0)
+        self.t.tick(focused=True, window_key="hwnd:101", window_label="W1")
+        self.assertIs(self.t.state, TimerState.IDLE)
+        self.assertEqual(self.t.sm.last_activity, 0.0)
+        self.assertAlmostEqual(self.t.day_metrics(DAY).active_s, 0.0)
+
+    def test_hook_drops_taskbar_and_focus_activating_clicks_before_ginger_is_foreground(self) -> None:
+        out_q: "queue.Queue" = queue.Queue()
+        hook = InputHookThread(out_q)
+
+        # Simulate: Chrome (0x100) is foreground; user clicks Ginger (0x200) to focus it.
+        # 1. WM_LBUTTONDOWN hits click_hwnd=0x200 while fg_hwnd=0x100 -> dropped!
+        with patch("ginger_tracker.win32_input.IS_WINDOWS", True), \
+             patch("ginger_tracker.win32_input.user32.GetForegroundWindow", return_value=0x100), \
+             patch("ginger_tracker.win32_input._same_window_family", return_value=False):
+            hook._emit(RawInput(EventKind.BUTTON_DOWN, 10.0, button="left"), pt=(400, 400), click_hwnd=0x200)
+        self.assertTrue(out_q.empty())
+
+        # 2. Windows switches foreground to Ginger (0x200); WM_LBUTTONUP arrives ->
+        #    buttons_down was cleared on fg change, so stray BUTTON_UP is ignored!
+        with patch("ginger_tracker.win32_input.IS_WINDOWS", True), \
+             patch("ginger_tracker.win32_input.user32.GetForegroundWindow", return_value=0x200), \
+             patch("ginger_tracker.win32_input._same_window_family", return_value=True):
+            hook._emit(RawInput(EventKind.BUTTON_UP, 10.05, button="left"), pt=(400, 400), click_hwnd=0x200)
+        self.assertTrue(out_q.empty())
+
+        # 3. Genuine click INSIDE already-focused Ginger (0x200) -> emitted!
+        with patch("ginger_tracker.win32_input.IS_WINDOWS", True), \
+             patch("ginger_tracker.win32_input.user32.GetForegroundWindow", return_value=0x200), \
+             patch("ginger_tracker.win32_input._same_window_family", return_value=True):
+            hook._emit(RawInput(EventKind.BUTTON_DOWN, 11.0, button="left"), pt=(420, 420), click_hwnd=0x200)
+        self.assertEqual(out_q.qsize(), 1)
+        ev = out_q.get_nowait()
+        self.assertTrue(ev.classified.counts)
+        self.assertEqual(ev.hwnd, 0x200)
 
 
 if __name__ == "__main__":
