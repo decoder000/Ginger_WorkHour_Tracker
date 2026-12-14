@@ -413,7 +413,7 @@ class DetectionWorker:
 
     def _publish_snapshot(self, focus_snap: FocusSnapshot) -> None:
         views: dict[str, HwndStateView] = {}
-        any_pending = False
+        any_pending = bool(self.pipeline.pending_submissions)
         for st in self.pipeline.states_by_hwnd.values():
             if st.pending_submit_check:
                 any_pending = True

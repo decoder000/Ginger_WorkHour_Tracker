@@ -42,6 +42,8 @@ CANCEL_KEYS = frozenset({VK_ESCAPE, VK_N})
 
 TRANSITION_DEFAULT_S = 15.0
 TRANSITION_TOPOLOGY_S = 4.0
+PENDING_SUBMISSION_TTL_S = 20.0
+PENDING_SUBMISSION_COOLDOWN_S = 4.0
 CONFIRM_DISMISS_GRACE_S = 0.75
 # Shared cross-source (telemetry <-> window/UIA/OCR) submission dedup window
 SUBMISSION_DEDUP_WINDOW_S = 30.0
@@ -633,6 +635,14 @@ class DetectionDebugLogger:
 # Shared Cross-Source Submission Deduplication (Telemetry <-> Window/UIA/OCR)
 # ----------------------------------------------------------------------
 @dataclass
+class PendingSubmission:
+    """Background verification entry for a submit triggered while Ginger was focused."""
+    hwnd: int
+    timestamp: float
+    counted: bool = False
+
+
+@dataclass
 class SubmissionRecord:
     ts: float
     window_key: str
@@ -805,6 +815,8 @@ class ThreeLayerDetectionPipeline:
         self.telemetry_poll_s = max(0.0, float(telemetry_poll_s))
         self._last_telemetry_poll = -1e18
         self.dedup = SubmissionDeduplicator(dedup_window_s)
+        self.pending_submissions: dict[int, PendingSubmission] = {}
+        self._submit_cooldown_until_by_hwnd: dict[int, float] = {}
 
     def state_for(self, hwnd: int, window_key: str = "", window_label: str = "") -> HwndLifecycleState:
         st = self.states_by_hwnd.get(hwnd)
@@ -824,10 +836,14 @@ class ThreeLayerDetectionPipeline:
         return self.telemetry.task_history
 
     def any_in_transition(self, now: float) -> bool:
-        return any(st.in_transition(now) for st in self.states_by_hwnd.values())
+        return bool(self.pending_submissions) or any(
+            st.in_transition(now) for st in self.states_by_hwnd.values()
+        )
 
     def reset_all_states(self) -> None:
         self.states_by_hwnd.clear()
+        self.pending_submissions.clear()
+        self._submit_cooldown_until_by_hwnd.clear()
         self.dedup.clear()
         if self.telemetry is not None:
             self.telemetry.clear_dedup_history()
@@ -835,11 +851,54 @@ class ThreeLayerDetectionPipeline:
     def clear_submission_dedup(self) -> None:
         """Forget recent submissions (e.g. after Undo) so a re-submit counts."""
         self.dedup.clear()
+        self._submit_cooldown_until_by_hwnd.clear()
         for st in self.states_by_hwnd.values():
             st.release_submit_lock()
         if self.telemetry is not None:
             self.telemetry.clear_dedup_history()
         self.debug_logger.log_event("DEDUP_RESET", "Shared submission dedup history cleared")
+
+    def _is_foreground_hwnd(self, hwnd: int) -> bool:
+        if not hwnd:
+            return False
+        if self.last_desktop is None:
+            return True
+        if self.last_desktop.active_root_hwnd == hwnd or self.last_desktop.foreground_hwnd == hwnd:
+            return True
+        win = self.last_desktop.by_hwnd(hwnd)
+        return bool(win is not None and win.is_foreground)
+
+    def _is_in_submit_cooldown(self, hwnd: int, now: float) -> bool:
+        return bool(hwnd) and now < self._submit_cooldown_until_by_hwnd.get(hwnd, 0.0)
+
+    def _record_pending_submission(self, hwnd: int, now: float) -> None:
+        if not hwnd:
+            return
+        self.pending_submissions[hwnd] = PendingSubmission(
+            hwnd=hwnd, timestamp=now, counted=False
+        )
+
+    def _clear_pending_submission(self, hwnd: int) -> None:
+        if hwnd:
+            self.pending_submissions.pop(hwnd, None)
+
+    def _expire_pending_submissions(self, now: float) -> None:
+        for h in [h for h, until in self._submit_cooldown_until_by_hwnd.items() if now >= until]:
+            self._submit_cooldown_until_by_hwnd.pop(h, None)
+        for h, entry in list(self.pending_submissions.items()):
+            if entry.counted:
+                self.pending_submissions.pop(h, None)
+                continue
+            if (now - entry.timestamp) >= PENDING_SUBMISSION_TTL_S:
+                self.pending_submissions.pop(h, None)
+                st = self.states_by_hwnd.get(h)
+                if st is not None and st.pending_submit_check:
+                    st.clear_submit_attempt()
+                    self.debug_logger.log_event(
+                        "TIMEOUT",
+                        f"Pending background submission expired after {PENDING_SUBMISSION_TTL_S:.0f}s "
+                        f"without verification on {st.window_label or st.window_key}",
+                    )
 
     # ------------------------------------------------------------------
     # Hotkey & Confirmation Input Feed
@@ -867,6 +926,7 @@ class ThreeLayerDetectionPipeline:
         st = self.state_for(root_hwnd, window_key or rk, window_label or rl)
         if st.pending_submit_check:
             st.clear_submit_attempt()
+            self._clear_pending_submission(root_hwnd)
         if not st.submitting_active:
             st.release_submit_lock()
         st.download_requested_at = now
@@ -939,7 +999,8 @@ class ThreeLayerDetectionPipeline:
         st.user_confirmed_at = None
         st.submitting_seen = False
         st.last_topology_error = ""
-        st.enter_transition("after_ctrl_a", now, TRANSITION_DEFAULT_S)
+        self._record_pending_submission(root_hwnd, now)
+        st.enter_transition("after_ctrl_a", now, PENDING_SUBMISSION_TTL_S)
         self.debug_logger.log_event(
             "HOTKEY",
             f"Ctrl+A on {st.window_label or st.window_key} -> pending_submit_check=True (awaiting verification)",
@@ -964,12 +1025,33 @@ class ThreeLayerDetectionPipeline:
             return []
         st = self.states_by_hwnd[root_hwnd]
         if not st.pending_submit_check:
+            if (
+                button == "left"
+                and kind in (None, EventKind.BUTTON_DOWN, EventKind.BUTTON_UP)
+                and pt is not None
+                and any(rect_contains(r, pt[0], pt[1]) for r in st.last_yes_button_rects)
+                and self._is_foreground_hwnd(root_hwnd)
+            ):
+                if not st.submitting_active:
+                    st.submitting_counted = False
+                st.pending_submit_check = True
+                st.pre_submit_signature = st.last_cue_signature
+                st.user_confirmed = True
+                st.confirmation_seen = True
+                st.user_confirmed_at = now
+                self._record_pending_submission(root_hwnd, now)
+                st.enter_transition("after_confirm", now, PENDING_SUBMISSION_TTL_S)
+                self.debug_logger.log_event(
+                    "CONFIRM",
+                    f"Submit triggered via Yes/Submit button click at {pt} on {st.window_label or st.window_key}",
+                )
             return []
 
         # Keyboard confirmation / cancellation
         if kind in (None, EventKind.KEY_DOWN) and vk:
             if vk in CANCEL_KEYS:
                 st.clear_submit_attempt()
+                self._clear_pending_submission(root_hwnd)
                 self.debug_logger.log_event(
                     "CONFIRM",
                     f"Submit cancelled via key vk=0x{vk:02x} on {st.window_label or st.window_key}",
@@ -988,7 +1070,8 @@ class ThreeLayerDetectionPipeline:
                 st.user_confirmed = True
                 st.fast_key_confirmed = True
                 st.user_confirmed_at = now
-                st.enter_transition("after_confirm", now, TRANSITION_DEFAULT_S)
+                self._record_pending_submission(root_hwnd, now)
+                st.enter_transition("after_confirm", now, PENDING_SUBMISSION_TTL_S)
                 self.debug_logger.log_event(
                     "CONFIRM",
                     f"Submit confirmed via key vk=0x{vk:02x} on {st.window_label or st.window_key}",
@@ -1001,6 +1084,7 @@ class ThreeLayerDetectionPipeline:
                 x, y = pt
                 if any(rect_contains(r, x, y) for r in st.last_cancel_button_rects):
                     st.clear_submit_attempt()
+                    self._clear_pending_submission(root_hwnd)
                     self.debug_logger.log_event(
                         "CONFIRM",
                         f"Submit cancelled via No/Cancel button click at {pt} on {st.window_label or st.window_key}",
@@ -1019,7 +1103,8 @@ class ThreeLayerDetectionPipeline:
                     st.user_confirmed = True
                     st.confirmation_seen = True
                     st.user_confirmed_at = now
-                    st.enter_transition("after_confirm", now, TRANSITION_DEFAULT_S)
+                    self._record_pending_submission(root_hwnd, now)
+                    st.enter_transition("after_confirm", now, PENDING_SUBMISSION_TTL_S)
                     self.debug_logger.log_event(
                         "CONFIRM",
                         f"Submit confirmed via Yes button click at {pt} on {st.window_label or st.window_key}",
@@ -1028,7 +1113,8 @@ class ThreeLayerDetectionPipeline:
                 if st.confirmation_visible:
                     st.tentative_click_confirm = True
                     st.user_confirmed_at = now
-                    st.enter_transition("after_confirm", now, TRANSITION_DEFAULT_S)
+                    self._record_pending_submission(root_hwnd, now)
+                    st.enter_transition("after_confirm", now, PENDING_SUBMISSION_TTL_S)
                     self.debug_logger.log_event(
                         "CONFIRM",
                         f"Tentative dialog click at {pt} while confirmation visible on {st.window_label or st.window_key}",
@@ -1038,7 +1124,8 @@ class ThreeLayerDetectionPipeline:
                 st.user_confirmed = True
                 st.confirmation_seen = True
                 st.user_confirmed_at = now
-                st.enter_transition("after_confirm", now, TRANSITION_DEFAULT_S)
+                self._record_pending_submission(root_hwnd, now)
+                st.enter_transition("after_confirm", now, PENDING_SUBMISSION_TTL_S)
                 self.debug_logger.log_event(
                     "CONFIRM",
                     f"Submit confirmed via click on {st.window_label or st.window_key}",
@@ -1048,17 +1135,96 @@ class ThreeLayerDetectionPipeline:
     # ------------------------------------------------------------------
     # Three-Layer Poll Step
     # ------------------------------------------------------------------
+    def _inspect_window(
+        self, st: HwndLifecycleState, win: Win32RootWindow, ts: float
+    ) -> list[DetectionAction]:
+        # Layer 2: UIA inspection on active window, any pending-submission HWND,
+        # any window with popups, any window in transition, or any window without an active task yet.
+        should_read_uia = (
+            win.is_foreground
+            or win.hwnd in self.pending_submissions
+            or bool(win.popups)
+            or st.in_transition(ts)
+            or not st.has_active_task
+        )
+        uia_snap = (
+            self.uia_reader.inspect_window(win)
+            if should_read_uia
+            else EMPTY_UIA_SNAPSHOT
+        )
+
+        pre_signals = classify_window_signals(win, uia_snap, EMPTY_OCR_SNAPSHOT)
+
+        # Layer 3: Targeted Windows OCR ONLY during active transitions when
+        # Win32 + UIA text is empty or ambiguous (and only on foreground or
+        # transitioning Ginger window — never full desktop).
+        ocr_snap = EMPTY_OCR_SNAPSHOT
+        if needs_transition_ocr(st, win, uia_snap, pre_signals, ts):
+            ocr_snap = self.ocr_reader.read_during_transition(win, ts)
+            signals = (
+                classify_window_signals(win, uia_snap, ocr_snap)
+                if ocr_snap.invoked
+                else pre_signals
+            )
+        else:
+            signals = pre_signals
+
+        win_actions = self._advance_hwnd_state(st, win, signals, ts)
+        self.debug_logger.log_observation(win, uia_snap, ocr_snap, signals, st)
+        return win_actions
+
+    def _check_unlisted_pending_hwnd(
+        self, saved_hwnd: int, desktop: Win32DesktopSnapshot, ts: float
+    ) -> list[DetectionAction]:
+        """Inspect a saved pending-submission HWND directly even if it was not
+        returned in ``desktop.windows`` (e.g. backgrounded/unlisted window)."""
+        backend = getattr(self.win32_enum, "_backend", None)
+        read_fn = getattr(backend, "read_window", None)
+        if not callable(read_fn):
+            return []
+        try:
+            rec = read_fn(saved_hwnd)
+        except Exception:
+            return []
+        if rec is None:
+            return []
+        st = self.state_for(saved_hwnd)
+        children = (
+            self.win32_enum._read_children(rec, limit=32)
+            if hasattr(self.win32_enum, "_read_children")
+            else rec.child_controls
+        )
+        win = Win32RootWindow(
+            hwnd=rec.hwnd,
+            pid=rec.pid or st.pid,
+            window_key=st.window_key,
+            window_label=st.window_label,
+            title=rec.title,
+            class_name=rec.class_name,
+            exe_path=rec.exe_path,
+            rect=rec.rect,
+            is_foreground=(rec.hwnd == desktop.foreground_hwnd),
+            focused_hwnd=desktop.foreground_hwnd if rec.hwnd == desktop.foreground_hwnd else 0,
+            popups=(),
+            child_controls=children,
+        )
+        if win.pid:
+            st.pid = win.pid
+        return self._inspect_window(st, win, ts)
+
     def step(self, now: float | None = None) -> tuple[Win32DesktopSnapshot, list[DetectionAction]]:
         """Execute one deterministic 3-layer scan on the background worker thread."""
         ts = time.time() if now is None else now
+        self._expire_pending_submissions(ts)
         desktop = self.win32_enum.enumerate(now=ts)
         self.last_desktop = desktop
         actions: list[DetectionAction] = []
 
         live_hwnds = {w.hwnd for w in desktop.windows}
-        for stale_hwnd in [h for h in self.states_by_hwnd if h not in live_hwnds]:
+        keep_hwnds = live_hwnds | set(self.pending_submissions.keys())
+        for stale_hwnd in [h for h in self.states_by_hwnd if h not in keep_hwnds]:
             self.states_by_hwnd.pop(stale_hwnd, None)
-        self.ocr_reader.prune_hwnds(live_hwnds)
+        self.ocr_reader.prune_hwnds(keep_hwnds)
 
         for win in desktop.windows:
             st = self.state_for(win.hwnd, win.window_key, win.window_label)
@@ -1070,42 +1236,17 @@ class ThreeLayerDetectionPipeline:
         # task/user metadata for cross-source deduplication.
         actions.extend(self._poll_telemetry(desktop, ts))
 
+        checked_hwnds: set[int] = set()
         for win in desktop.windows:
             st = self.state_for(win.hwnd, win.window_key, win.window_label)
+            actions.extend(self._inspect_window(st, win, ts))
+            checked_hwnds.add(win.hwnd)
 
-            # Layer 2: UIA inspection on active window, any window with popups,
-            # any window in transition, or any window without an active task yet.
-            should_read_uia = (
-                win.is_foreground
-                or bool(win.popups)
-                or st.in_transition(ts)
-                or not st.has_active_task
-            )
-            uia_snap = (
-                self.uia_reader.inspect_window(win)
-                if should_read_uia
-                else EMPTY_UIA_SNAPSHOT
-            )
-
-            pre_signals = classify_window_signals(win, uia_snap, EMPTY_OCR_SNAPSHOT)
-
-            # Layer 3: Targeted Windows OCR ONLY during active transitions when
-            # Win32 + UIA text is empty or ambiguous (and only on foreground or
-            # transitioning Ginger window — never full desktop).
-            ocr_snap = EMPTY_OCR_SNAPSHOT
-            if needs_transition_ocr(st, win, uia_snap, pre_signals, ts):
-                ocr_snap = self.ocr_reader.read_during_transition(win, ts)
-                signals = (
-                    classify_window_signals(win, uia_snap, ocr_snap)
-                    if ocr_snap.invoked
-                    else pre_signals
-                )
-            else:
-                signals = pre_signals
-
-            win_actions = self._advance_hwnd_state(st, win, signals, ts)
-            actions.extend(win_actions)
-            self.debug_logger.log_observation(win, uia_snap, ocr_snap, signals, st)
+        # Check any pending_submissions entries by their saved HWND even if
+        # GetForegroundWindow() is now a different window or it wasn't listed.
+        for saved_hwnd in list(self.pending_submissions):
+            if saved_hwnd not in checked_hwnds:
+                actions.extend(self._check_unlisted_pending_hwnd(saved_hwnd, desktop, ts))
 
         return desktop, actions
 
@@ -1149,6 +1290,11 @@ class ThreeLayerDetectionPipeline:
             awin = desktop.by_hwnd(desktop.active_root_hwnd)
             if awin is not None:
                 return awin, False
+        if len(self.pending_submissions) == 1:
+            pending_hwnd = next(iter(self.pending_submissions))
+            for w in wins:
+                if w.hwnd == pending_hwnd:
+                    return w, False
         return None, False
 
     def handle_telemetry_event(
@@ -1222,6 +1368,7 @@ class ThreeLayerDetectionPipeline:
             )
             return []
 
+        had_pending = bool(hwnd and hwnd in self.pending_submissions)
         act = self._accept_submission(
             source="telemetry",
             now=ev.ts,
@@ -1237,7 +1384,7 @@ class ThreeLayerDetectionPipeline:
         )
         if act is None:
             return []
-        if st is not None and exact:
+        if st is not None and (exact or had_pending):
             # Telemetry confirmed the submission: settle this window's cycle so the
             # UI path cannot add a second +1 when "Submitting" or a cleared
             # workspace is observed afterwards.
@@ -1277,6 +1424,17 @@ class ThreeLayerDetectionPipeline:
             detail=detail,
         )
         where = f"{window_label or window_key} pid={pid}"
+        if self._is_in_submit_cooldown(hwnd, now):
+            self.debug_logger.log_event(
+                "DEDUP_SKIP",
+                f"Submission skipped on {where}: HWND {hwnd:#x} in "
+                f"{PENDING_SUBMISSION_COOLDOWN_S:.0f}s cooldown",
+            )
+            return None
+        pending_entry = self.pending_submissions.get(hwnd) if hwnd else None
+        if pending_entry is not None and pending_entry.counted:
+            self.pending_submissions.pop(hwnd, None)
+            return None
         prior = self.dedup.check_and_register(cand)
         if prior is not None:
             self.debug_logger.log_event(
@@ -1286,6 +1444,11 @@ class ThreeLayerDetectionPipeline:
                 f"(task_id={task_id or prior.task_id!r} task_name={task_name or prior.task_name!r})",
             )
             return None
+        if pending_entry is not None:
+            pending_entry.counted = True
+            self.pending_submissions.pop(hwnd, None)
+        if hwnd:
+            self._submit_cooldown_until_by_hwnd[hwnd] = now + PENDING_SUBMISSION_COOLDOWN_S
         self.debug_logger.log_event(
             "MAP_INCREMENT",
             f"+1 map via {source}:{detail} on {where} user_id={user_id!r} role={role!r} "
@@ -1436,6 +1599,7 @@ class ThreeLayerDetectionPipeline:
         if signals.has_topology_error:
             was_pending = st.pending_submit_check
             st.clear_submit_attempt()
+            self._clear_pending_submission(st.hwnd)
             st.release_submit_lock()
             st.topology_checked_in_cycle = False
             st.has_active_task = True
@@ -1483,6 +1647,7 @@ class ThreeLayerDetectionPipeline:
         if st.pending_submit_check:
             if signals.has_transfer_error:
                 st.clear_submit_attempt()
+                self._clear_pending_submission(st.hwnd)
                 st.has_active_task = True
                 self.debug_logger.log_event(
                     "SUBMIT_ERROR",
@@ -1569,6 +1734,7 @@ class ThreeLayerDetectionPipeline:
                     # Dialog closed after tentative click, no Submitting appeared, and the
                     # exact same task remains loaded -> user clicked No / dismissed dialog.
                     st.clear_submit_attempt()
+                    self._clear_pending_submission(st.hwnd)
                     self.debug_logger.log_event(
                         "CONFIRM",
                         f"Confirmation closed with loaded task unchanged on {st.window_label or st.window_key} -> cancelled",
@@ -1586,7 +1752,11 @@ class ThreeLayerDetectionPipeline:
                     return out
 
             # Safety expiration if Ctrl+A never produced confirmation or submitting
-            if st.pending_submit_check and now > st.transition_until:
+            if (
+                st.pending_submit_check
+                and st.hwnd not in self.pending_submissions
+                and now > st.transition_until
+            ):
                 st.clear_submit_attempt()
                 self.debug_logger.log_event(
                     "TIMEOUT",

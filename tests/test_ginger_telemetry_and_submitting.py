@@ -784,5 +784,138 @@ class CtrlTToCtrlASubmissionTests(_PipelineCase):
         self.assertEqual(self.maps(), 1)
 
 
+class BackgroundPendingSubmissionQueueTests(_PipelineCase):
+    with_telemetry = True
+
+    def test_ctrl_a_then_switch_window_finishes_verifying_and_applies_4s_cooldown(self) -> None:
+        self.step()
+        # Trigger Ctrl+A while Ginger 2025 is in the foreground
+        self.assertTrue(self.pipeline.on_ctrl_a(0xA01, self.clock()))
+        self.assertIn(0xA01, self.pipeline.pending_submissions)
+        entry = self.pipeline.pending_submissions[0xA01]
+        self.assertFalse(entry.counted)
+
+        # Immediately switch to a different foreground window (e.g. Chrome)
+        self.win32.set_window(
+            RawWindowRecord(0x9999, 9999, "Chrome", r"C:\Program Files\Chrome\chrome.exe", rect=(0, 0, 1200, 800))
+        )
+        self.win32.fg_hwnd = 0x9999
+
+        # Ginger finishes submitting in the background while Chrome is foreground
+        self.show_submitting_popup()
+        self.step(0.5)
+        self.assertEqual(self.maps(), 1)
+        # Immediately removed from pending_submissions once verified
+        self.assertNotIn(0xA01, self.pipeline.pending_submissions)
+
+        # Switch back to Ginger within the 4-second cooldown -> must never double-count
+        self.win32.remove_window(0xA91)
+        self.step(0.5)
+        self.win32.fg_hwnd = 0xA01
+        self.show_submitting_popup()
+        self.step(1.0)  # only 1.5s since increment -> blocked by 4s HWND cooldown
+        self.assertEqual(self.maps(), 1)
+
+        # After the 4-second cooldown expires, a genuine new submission counts
+        self.win32.remove_window(0xA91)
+        self.step(0.5)
+        self.step(3.0)  # now > 4.0s past the first increment
+        self.show_submitting_popup()
+        self.step(0.2)
+        self.assertEqual(self.maps(), 2)
+
+    def test_submit_click_then_switch_window_verifies_via_background_log(self) -> None:
+        self.step()
+        # Confirmation dialog visible while Ginger is foreground
+        self.win32.set_window(
+            RawWindowRecord(
+                0xA98, PID, "Confirm Submission", GINGER_EXE, owner_hwnd=0xA01,
+                class_name="#32770", is_popup=True, is_dialog_frame=True,
+                child_controls=(RawChildControl(0xA99, "Button", "Submit", (450, 350, 520, 380)),),
+            )
+        )
+        self.step(0.2)
+        # Direct Submit button click while Ginger is foreground (without Ctrl+A)
+        self.pipeline.on_confirm_input(
+            0xA01, self.clock(), kind=EventKind.BUTTON_UP, button="left", pt=(480, 365)
+        )
+        self.assertIn(0xA01, self.pipeline.pending_submissions)
+        self.assertFalse(self.pipeline.pending_submissions[0xA01].counted)
+
+        # Immediately switch away to another window
+        self.win32.remove_window(0xA98)
+        self.win32.set_window(
+            RawWindowRecord(0x8888, 8888, "Notes", r"C:\Windows\notepad.exe", rect=(0, 0, 800, 600))
+        )
+        self.win32.fg_hwnd = 0x8888
+
+        # Verification succeeds via Ginger LOG while unfocused
+        self.tree.write_log("".join(submission_lines("landcover-bg", "555")))
+        self.step(0.5)
+        self.assertEqual(self.maps(), 1)
+        self.assertNotIn(0xA01, self.pipeline.pending_submissions)
+
+        # Switch back to Ginger 1s later with UI flicker -> cooldown prevents double-count
+        self.win32.fg_hwnd = 0xA01
+        self.show_submitting_popup()
+        self.step(1.0)
+        self.assertEqual(self.maps(), 1)
+
+    def test_background_topology_error_still_blocks_pending_submission(self) -> None:
+        self.step()
+        self.pipeline.on_ctrl_a(0xA01, self.clock())
+        self.assertIn(0xA01, self.pipeline.pending_submissions)
+
+        # Switch away to another window
+        self.win32.fg_hwnd = 0x9999
+        # Topology error appears on the background Ginger HWND
+        self.win32.set_window(
+            RawWindowRecord(
+                0xA75, PID, "Topology Error", GINGER_EXE, owner_hwnd=0xA01,
+                class_name="#32770", is_popup=True, is_dialog_frame=True,
+                child_controls=(RawChildControl(0xA76, "Static", "Unclosed polygon found", (0, 0, 10, 10)),),
+            )
+        )
+        actions = self.step(0.3)
+        self.assertIn(ActionKind.TOPOLOGY_ERROR, [a.kind for a in actions])
+        self.assertEqual(self.maps(), 0)
+        self.assertNotIn(0xA01, self.pipeline.pending_submissions)
+
+    def test_unverified_pending_submission_expires_after_20_seconds_without_increment(self) -> None:
+        self.step()
+        self.pipeline.on_ctrl_a(0xA01, self.clock())
+        self.assertIn(0xA01, self.pipeline.pending_submissions)
+
+        # Switch away; no submission verification ever arrives
+        self.win32.fg_hwnd = 0x9999
+        self.step(19.5)
+        self.assertIn(0xA01, self.pipeline.pending_submissions)
+        self.assertEqual(self.maps(), 0)
+
+        # Past 20 seconds -> expired without incrementing
+        self.step(1.0)
+        self.assertNotIn(0xA01, self.pipeline.pending_submissions)
+        self.assertFalse(self.pipeline.state_for(0xA01).pending_submit_check)
+        self.assertEqual(self.maps(), 0)
+
+    def test_unlisted_background_hwnd_still_checked_by_saved_hwnd(self) -> None:
+        self.step()
+        self.pipeline.on_ctrl_a(0xA01, self.clock())
+        self.assertIn(0xA01, self.pipeline.pending_submissions)
+
+        # Switch away and mark Ginger window non-visible so list_visible_windows omits it,
+        # while read_window(0xA01) still returns the updated title/state.
+        self.win32.fg_hwnd = 0x9999
+        self.win32.set_window(
+            RawWindowRecord(
+                0xA01, PID, "Ginger 2025 - Submitting...", GINGER_EXE,
+                rect=(0, 0, 1280, 720), visible=False,
+            )
+        )
+        self.step(0.5)
+        self.assertEqual(self.maps(), 1)
+        self.assertNotIn(0xA01, self.pipeline.pending_submissions)
+
+
 if __name__ == "__main__":
     unittest.main()
